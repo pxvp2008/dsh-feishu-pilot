@@ -12,8 +12,9 @@ function makeHarness({ registry, lark } = {}) {
     map: { bySessionId: () => null, isAllowed: () => true, notifyChatId: 'oc_notify' },
     getChannel: () => ({}),
     push: async (platform, chatId, out) => {
-      pushed.push({ platform, chatId, out });
-      return { messageId: 'm-card' };
+      const messageId = `m-${pushed.length + 1}`;
+      pushed.push({ platform, chatId, out, messageId });
+      return { messageId };
     },
     channelsStatus: () => [{ platform: 'feishu', status: { connected: true } }],
   };
@@ -98,7 +99,7 @@ test('共享审批登记：一个实例发出的审批可由另一个实例处�
       chatId: 'oc_notify',
       userId: 'u1',
       data: card.buttons[0].id,
-      messageId: 'm-card',
+      messageId: a.pushed[0].messageId,
     });
     await waitFor(() => settled, 1000);
     assert.equal(await pending, 'allowed-once');
@@ -107,6 +108,47 @@ test('共享审批登记：一个实例发出的审批可由另一个实例处�
   } finally {
     a.remoteApproval.dispose();
     b.remoteApproval.dispose();
+  }
+});
+
+test('多个非绑定审批同时挂起时，按各自卡片结算互不串审批', async () => {
+  const { ctx, pushed, remoteApproval } = makeHarness();
+  const handler = ctx.handlersOf('approval/request')[0];
+  const pendings = ['c1', 'c2', 'c3'].map((callId) => handler(
+    { agent: { id: 's1' }, toolName: 'pwsh', callId, reason: '测试', signal: undefined },
+    () => new Promise(() => {}),
+  ));
+  try {
+    await waitFor(() => pushed.filter((p) => p.out?.buttons?.length).length === 3);
+    const cards = pushed.slice(0, 3);
+    assert.equal(new Set(cards.map((p) => p.out.buttons[0].id.split(':')[1])).size, 3);
+
+    // 反序、混合批准/拒绝：每张卡必须仍对应自己的审批
+    await remoteApproval.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_notify',
+      userId: 'u1',
+      data: cards[2].out.buttons[1].id,
+      messageId: cards[2].messageId,
+    });
+    await remoteApproval.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_notify',
+      userId: 'u1',
+      data: cards[0].out.buttons[0].id,
+      messageId: cards[0].messageId,
+    });
+    await remoteApproval.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_notify',
+      userId: 'u1',
+      data: cards[1].out.buttons[0].id,
+      messageId: cards[1].messageId,
+    });
+    assert.deepEqual(await Promise.all(pendings), ['allowed-once', 'allowed-once', 'rejected']);
+    assert.equal(remoteApproval.pending(), 0);
+  } finally {
+    remoteApproval.dispose();
   }
 });
 

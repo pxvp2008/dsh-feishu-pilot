@@ -4,7 +4,14 @@ import assert from 'node:assert/strict';
 import { ApprovalManager } from '../lib/core/approvals.js';
 import { defaultSessionServices, emit, makeCtx, PROMPT, userMessageEvent, waitFor } from './helpers.mjs';
 
-const makeReq = () => ({ agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined });
+const makeReq = (overrides = {}) => ({
+  agent: { id: 's1' },
+  toolName: 'pwsh',
+  callId: 'c1',
+  reason: '测试',
+  signal: undefined,
+  ...overrides,
+});
 
 function setup({ patchFails = false, registry = null } = {}) {
   const { session, services } = defaultSessionServices();
@@ -21,7 +28,7 @@ function setup({ patchFails = false, registry = null } = {}) {
     map,
     send: async (chat, out) => {
       sent.push({ chat, out });
-      return { messageId: 'm1' };
+      return { messageId: `m${sent.length}` };
     },
     logLine: () => {},
     registry,
@@ -148,6 +155,34 @@ test('共享登记下 dispose 只清理自己创建的审批记录', async () =>
   } finally {
     a.dispose();
     b.dispose();
+  }
+});
+
+test('多个审批同时挂起时，按审批 ID 响应不会串审批', async () => {
+  const { binding, manager, sent, patched } = setup();
+  const pendings = [];
+  try {
+    for (const callId of ['c1', 'c2', 'c3']) {
+      pendings.push(manager.prompt(makeReq({ callId }), binding, async () => 'unavailable'));
+    }
+    await waitFor(() => sent.length === 3);
+    const ids = sent.map(({ out }) => out.buttons.find((b) => b.id.startsWith('approve:')).id.split(':')[1]);
+    assert.equal(new Set(ids).size, 3);
+
+    // 反序、混合批准/拒绝：每张卡必须仍对应自己的审批
+    assert.equal(manager.respond(ids[2], 'no', { platform: 'feishu', userId: 'u1' }), 'rejected');
+    assert.equal(manager.respond(ids[0], 'yes', { platform: 'feishu', userId: 'u1' }), 'accepted');
+    assert.equal(manager.respond(ids[1], 'yes', { platform: 'feishu', userId: 'u1' }), 'accepted');
+    assert.deepEqual(await Promise.all(pendings), ['allowed-once', 'allowed-once', 'rejected']);
+    await waitFor(() => patched.length === 3);
+    assert.equal(new Set(patched.map((p) => p.messageId)).size, 3);
+    for (const p of patched) {
+      const card = JSON.stringify(p.card);
+      assert.match(card, /审批已/);
+      assert.doesNotMatch(card, /"tag":"button"/);
+    }
+  } finally {
+    manager.dispose();
   }
 });
 
