@@ -231,6 +231,11 @@ export function apply(ctx, rawConfig = {}) {
     if (wired) return;
     wired = true;
     imHolder.current = core;
+    // 绑定会话审批：DSH/飞书任一端处理后，把原飞书卡片改成终态（去掉按钮）。
+    core.approvals.patchCard = async (messageId, card) => {
+      if (!larkHolder.available) throw new Error('lark client unavailable');
+      await larkHolder.patchCard(messageId, card);
+    };
     // 0.12.0：feishu_send（agent 主动发消息），只允许本会话绑定的聊天
     const registerSend = (c) => {
       try {

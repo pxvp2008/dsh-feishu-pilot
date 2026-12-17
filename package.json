@@ -4,6 +4,9 @@
   "description": "扫码即把飞书变成 DSH 的远程控制台：桌面 GUI 会话的任务、审批和提问可在手机上继续，任务结束主动通知，GUI 与飞书双端同时受理，离开电脑也不停。",
   "type": "module",
   "main": "index.js",
+  "scripts": {
+    "test": "node test/run-all.mjs"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/pxvp2008/dsh-feishu-pilot.git"
