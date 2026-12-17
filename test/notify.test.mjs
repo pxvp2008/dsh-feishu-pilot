@@ -1,0 +1,59 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { NotifyBus } from '../lib/core/notify.js';
+import { defaultSessionServices, emit, makeCtx, PROMPT, userMessageEvent, waitFor } from './helpers.mjs';
+
+function setup() {
+  const { session, services } = defaultSessionServices();
+  const ctx = makeCtx(services);
+  const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
+  const sent = [];
+  const map = {
+    bySessionId: (id) => (id === session.id ? binding : null),
+    isOnline: () => false,
+  };
+  const bus = new NotifyBus({
+    ctx,
+    map,
+    send: async (chat, out) => {
+      sent.push({ chat, out });
+    },
+    sendFile: async () => false,
+    log: () => {},
+    lastUserTextFor: () => '',
+  });
+  bus.mount();
+  return { session, ctx, binding, sent, bus };
+}
+
+test('绑定会话的结果卡显示标题、工作区和对应问题', async () => {
+  const { session, ctx, binding, sent, bus } = setup();
+  await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
+  await emit(ctx, 'session/event', session, userMessageEvent());
+
+  await bus.handleTurnEnd(binding, { reason: { kind: 'completed' } });
+
+  assert.equal(sent.length, 1);
+  const text = sent[0].out.text;
+  assert.match(text, /会话：修复登录超时/);
+  assert.match(text, /工作区：dsh-feishu-pilot/);
+  assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  bus.dispose();
+});
+
+test('绑定会话的出错通知也显示标题、工作区和对应问题', async () => {
+  const { session, ctx, sent, bus } = setup();
+  await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
+  await emit(ctx, 'session/event', session, userMessageEvent());
+
+  bus.onAgentError({ id: session.id }, new Error('boom'));
+  await waitFor(() => sent.length > 0);
+
+  const text = sent[0].out.text;
+  assert.match(text, /会话：修复登录超时/);
+  assert.match(text, /工作区：dsh-feishu-pilot/);
+  assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(text, /Agent 出错：boom/);
+  bus.dispose();
+});
