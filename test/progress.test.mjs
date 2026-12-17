@@ -27,6 +27,7 @@ test('进度卡显示会话标题、工作区，并把绑定会话的问题同�
   await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
   assert.match(JSON.stringify(sent[0].card), /会话：修复登录超时/);
   assert.match(JSON.stringify(sent[0].card), /工作区：dsh-feishu-pilot/);
+  assert.match(JSON.stringify(sent[0].card), /"update_multi":true/);
 
   // 运行时上下文不是用户问题，不应被当成「问题」写入卡片。
   await emit(ctx, 'session/event', session, userMessageEvent('系统注入', 'runtime-context'));

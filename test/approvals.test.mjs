@@ -6,7 +6,7 @@ import { defaultSessionServices, emit, makeCtx, PROMPT, userMessageEvent, waitFo
 
 const makeReq = () => ({ agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined });
 
-function setup({ patchFails = false } = {}) {
+function setup({ patchFails = false, registry = null } = {}) {
   const { session, services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
@@ -24,6 +24,7 @@ function setup({ patchFails = false } = {}) {
       return { messageId: 'm1' };
     },
     logLine: () => {},
+    registry,
   });
   manager.patchCard = async (messageId, card) => {
     if (patchFails) throw new Error('patch failed');
@@ -68,6 +69,7 @@ test('DSH 端先处理审批后，飞书原卡片更新为已处理并去掉按�
     assert.equal(patched.length, 1);
     assert.equal(patched[0].messageId, 'm1');
     const card = JSON.stringify(patched[0].card);
+    assert.match(card, /"update_multi":true/);
     assert.match(card, /审批已批准/);
     assert.match(card, /已在 DSH 端处理/);
     assert.doesNotMatch(card, /"tag":"button"/);
@@ -87,11 +89,65 @@ test('飞书端处理审批后，原卡片也更新为已处理', async () => {
     await waitFor(() => patched.length > 0);
 
     const card = JSON.stringify(patched[0].card);
+    assert.match(card, /"update_multi":true/);
     assert.match(card, /审批已批准/);
     assert.match(card, /已在飞书端处理/);
     assert.doesNotMatch(card, /"tag":"button"/);
   } finally {
     manager.dispose();
+  }
+});
+
+test('共享审批登记：另一个实例也能处理当前实例发出的审批', async () => {
+  const registry = { records: new Map(), recent: new Map() };
+  const { ctx, map, binding, manager: a, sent } = setup({ registry });
+  const bPatched = [];
+  const b = new ApprovalManager({
+    ctx,
+    map,
+    send: async () => ({ messageId: 'm1' }),
+    logLine: () => {},
+    registry,
+  });
+  b.patchCard = async (messageId, card) => {
+    bPatched.push({ messageId, card });
+  };
+  const pending = a.prompt(makeReq(), binding, async () => 'unavailable');
+  try {
+    await waitFor(() => sent.length > 0);
+    const id = sent[0].out.buttons[0].id.split(':')[1];
+    assert.equal(b.respond(id, 'yes', { platform: 'feishu', userId: 'u1' }), 'accepted');
+    assert.equal(await pending, 'allowed-once');
+    assert.equal(bPatched.length, 1);
+    assert.match(JSON.stringify(bPatched[0].card), /"update_multi":true/);
+    assert.equal(b.recentDecisions.has(id), true);
+  } finally {
+    a.dispose();
+    b.dispose();
+  }
+});
+
+test('共享登记下 dispose 只清理自己创建的审批记录', async () => {
+  const registry = { records: new Map(), recent: new Map() };
+  const { ctx, map, binding, manager: a, sent } = setup({ registry });
+  const b = new ApprovalManager({
+    ctx,
+    map,
+    send: async () => ({ messageId: 'm1' }),
+    logLine: () => {},
+    registry,
+  });
+  const pending = a.prompt(makeReq(), binding, async () => 'unavailable');
+  try {
+    await waitFor(() => sent.length > 0);
+    const id = sent[0].out.buttons[0].id.split(':')[1];
+    b.dispose();
+    assert.equal(a.records.has(id), true);
+    assert.equal(a.respond(id, 'yes', { platform: 'feishu', userId: 'u1' }), 'accepted');
+    assert.equal(await pending, 'allowed-once');
+  } finally {
+    a.dispose();
+    b.dispose();
   }
 });
 

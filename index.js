@@ -22,6 +22,7 @@ import { createRemoteApproval } from './lib/remote-approval.js';
 import { createRemoteQuestion } from './lib/remote-question.js';
 import { createSendToolDefinition } from './lib/send-tool.js';
 import { loadOverrides, applyOverrides } from './lib/im-overrides.js';
+import { getApprovalRegistry } from './lib/approval-registry.js';
 import { ensureFeishuWorkspace, DEFAULT_FEISHU_WS, resolveFeishuWsDir } from './lib/feishu-workspace.js';
 import { bootstrapCore, bootstrapFeishu } from './lib/boot.js';
 
@@ -254,7 +255,15 @@ export function apply(ctx, rawConfig = {}) {
     }
     const stateDir = stateDirOf(config);
     // 飞书审批 answerer 先于桥 attach 创建（bridge 覆写要路由 gapp:* 回调）
-    const remoteApproval = createRemoteApproval(ctx, { im: core, lark: larkHolder, config, ovrRef, log, stateDir });
+    const remoteApproval = createRemoteApproval(ctx, {
+      im: core,
+      lark: larkHolder,
+      config,
+      ovrRef,
+      log,
+      stateDir,
+      registry: getApprovalRegistry().remote,
+    });
     // 飞书提问/计划评审 answerer（bridge 覆写路由 guq:* 回调，同审批）
     const remoteQuestion = createRemoteQuestion(ctx, { im: core, config, ovrRef, log, stateDir });
     disposers.push(attach(ctx, core, { state, commands, switcher, ensureBinding, remoteApproval, remoteQuestion }));
