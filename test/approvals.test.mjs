@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { ApprovalManager } from '../lib/core/approvals.js';
 import { defaultSessionServices, emit, makeCtx, PROMPT, userMessageEvent, waitFor } from './helpers.mjs';
@@ -13,7 +14,7 @@ const makeReq = (overrides = {}) => ({
   ...overrides,
 });
 
-function setup({ patchFails = false, registry = null } = {}) {
+function setup({ patchFails = false, registry = null, sendImpl = null } = {}) {
   const { session, services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
@@ -28,6 +29,7 @@ function setup({ patchFails = false, registry = null } = {}) {
     map,
     send: async (chat, out) => {
       sent.push({ chat, out });
+      if (sendImpl) return sendImpl(chat, out);
       return { messageId: `m${sent.length}` };
     },
     logLine: () => {},
@@ -71,6 +73,7 @@ test('DSH 端先处理审批后，飞书原卡片更新为已处理并去掉按�
   try {
     const pending = manager.prompt(makeReq(), binding, async () => 'allowed-once');
     assert.equal(await pending, 'allowed-once');
+    await waitFor(() => patched.length === 1);
 
     assert.equal(sent.length, 1); // 只发了审批卡；卡片更新成功时不再补发文本
     assert.equal(patched.length, 1);
@@ -125,6 +128,7 @@ test('共享审批登记：另一个实例也能处理当前实例发出的审�
     const id = sent[0].out.buttons[0].id.split(':')[1];
     assert.equal(b.respond(id, 'yes', { platform: 'feishu', userId: 'u1' }), 'accepted');
     assert.equal(await pending, 'allowed-once');
+    await waitFor(() => bPatched.length === 1);
     assert.equal(bPatched.length, 1);
     assert.match(JSON.stringify(bPatched[0].card), /"update_multi":true/);
     assert.equal(b.recentDecisions.has(id), true);
@@ -191,6 +195,7 @@ test('飞书卡片更新失败时，DSH 端处理仍补发失效提示', async (
   try {
     const pending = manager.prompt(makeReq(), binding, async () => 'allowed-once');
     assert.equal(await pending, 'allowed-once');
+    await waitFor(() => sent.length === 2);
 
     assert.equal(sent.length, 2);
     assert.match(sent[1].out.text, /已在 DSH 端处理/);
@@ -239,6 +244,76 @@ test('外部取消会透传给 DSH 端待审批请求', async () => {
     original.abort(new Error('turn cancelled'));
     await waitFor(() => guiSignal.aborted === true);
     assert.equal(await pending, 'cancelled');
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('GUI 处理审批不等待飞书卡片推送完成', async () => {
+  const { manager, binding } = setup({ sendImpl: () => new Promise(() => {}) });
+  try {
+    const pending = manager.prompt(makeReq(), binding, async () => 'allowed-once');
+    const result = await Promise.race([pending, delay(200).then(() => 'TIMEOUT')]);
+    assert.equal(result, 'allowed-once');
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('审批超时后飞书卡片更新为已失效并去掉按钮', async () => {
+  const { manager, binding, sent, patched } = setup();
+  manager.timeoutSec = 0.05;
+  manager.pendingMaxSec = 10;
+  try {
+    void manager.prompt(makeReq(), binding, () => new Promise(() => {}));
+    await waitFor(() => sent.length >= 1);
+    await waitFor(() => patched.length >= 1);
+    const card = JSON.stringify(patched[0].card);
+    assert.match(card, /审批已失效/);
+    assert.match(card, /飞书卡片已失效/);
+    assert.doesNotMatch(card, /"tag":"button"/);
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('请求信号已取消时审批立即取消，不等待飞书卡片推送', async () => {
+  const { manager, binding } = setup({ sendImpl: () => new Promise(() => {}) });
+  const ac = new AbortController();
+  ac.abort(new Error('turn cancelled'));
+  const req = { ...makeReq(), signal: ac.signal };
+  try {
+    const result = await Promise.race([
+      manager.prompt(req, binding, async () => 'unavailable'),
+      delay(200).then(() => 'TIMEOUT'),
+    ]);
+    assert.equal(result, 'cancelled');
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('GUI 已处理时，仍在推送中的审批卡随后到达也会被置为终态', async () => {
+  let release = null;
+  const { manager, binding, patched } = setup({
+    sendImpl: () => new Promise((resolve) => { release = resolve; }),
+  });
+  let guiResolve = null;
+  try {
+    const pending = manager.prompt(makeReq(), binding, () => new Promise((resolve) => {
+      guiResolve = resolve;
+    }));
+    await waitFor(() => typeof release === 'function' && typeof guiResolve === 'function');
+    guiResolve('allowed-once');
+    const result = await Promise.race([pending, delay(200).then(() => 'TIMEOUT')]);
+    assert.equal(result, 'allowed-once');
+
+    release({ messageId: 'm-late' });
+    await waitFor(() => patched.length >= 1);
+    assert.equal(patched[0].messageId, 'm-late');
+    const card = JSON.stringify(patched[0].card);
+    assert.match(card, /审批已批准/);
+    assert.doesNotMatch(card, /"tag":"button"/);
   } finally {
     manager.dispose();
   }

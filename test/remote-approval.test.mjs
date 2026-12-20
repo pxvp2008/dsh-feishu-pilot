@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { createRemoteApproval } from '../lib/remote-approval.js';
 import { defaultSessionServices, makeCtx, waitFor } from './helpers.mjs';
 
-function makeHarness({ registry, lark } = {}) {
+function makeHarness({ registry, lark, pushImpl = null, timeoutSec = 5 } = {}) {
   const { services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const pushed = [];
@@ -14,6 +15,7 @@ function makeHarness({ registry, lark } = {}) {
     push: async (platform, chatId, out) => {
       const messageId = `m-${pushed.length + 1}`;
       pushed.push({ platform, chatId, out, messageId });
+      if (pushImpl) return pushImpl({ platform, chatId, out, messageId });
       return { messageId };
     },
     channelsStatus: () => [{ platform: 'feishu', status: { connected: true } }],
@@ -21,7 +23,7 @@ function makeHarness({ registry, lark } = {}) {
   const remoteApproval = createRemoteApproval(ctx, {
     im,
     lark: lark ?? { available: false },
-    config: { remoteApproval: { enabled: true, mode: 'feishu', timeoutSec: 5, targetChatId: '' } },
+    config: { remoteApproval: { enabled: true, mode: 'feishu', timeoutSec, targetChatId: '' } },
     ovrRef: { current: null },
     log: () => {},
     ...(registry ? { registry } : {}),
@@ -197,6 +199,77 @@ test('飞书端处理后，取消 DSH 端待审批请求', async () => {
     assert.equal(await pending, 'allowed-once');
     assert.equal(guiSignal.aborted, true);
     assert.equal(original.signal.aborted, false);
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
+test('GUI 处理审批不等待飞书卡片推送完成', async () => {
+  const { ctx, remoteApproval } = makeHarness({ pushImpl: () => new Promise(() => {}) });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  try {
+    const pending = handler(req, async () => 'allowed-once');
+    const result = await Promise.race([pending, delay(200).then(() => 'TIMEOUT')]);
+    assert.equal(result, 'allowed-once');
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
+test('审批超时后飞书卡片更新为已失效并去掉按钮', async () => {
+  const patched = [];
+  const { ctx, remoteApproval } = makeHarness({
+    timeoutSec: 0.1,
+    lark: {
+      available: true,
+      patchCard: async (messageId, card) => {
+        patched.push({ messageId, card });
+      },
+    },
+  });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  try {
+    void handler(req, () => new Promise(() => {}));
+    await waitFor(() => patched.length >= 1);
+    const card = JSON.stringify(patched[0].card);
+    assert.match(card, /审批已失效/);
+    assert.match(card, /飞书卡片已失效/);
+    assert.doesNotMatch(card, /"tag":"button"/);
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
+test('GUI 已处理时，仍在推送中的审批卡随后到达也会被置为终态', async () => {
+  let release = null;
+  const patched = [];
+  const { ctx, remoteApproval } = makeHarness({
+    lark: {
+      available: true,
+      patchCard: async (messageId, card) => {
+        patched.push({ messageId, card });
+      },
+    },
+    pushImpl: () => new Promise((resolve) => { release = resolve; }),
+  });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  let guiResolve = null;
+  try {
+    const pending = handler(req, () => new Promise((resolve) => { guiResolve = resolve; }));
+    await waitFor(() => typeof release === 'function' && typeof guiResolve === 'function');
+    guiResolve('allowed-once');
+    const result = await Promise.race([pending, delay(200).then(() => 'TIMEOUT')]);
+    assert.equal(result, 'allowed-once');
+
+    release({ messageId: 'm-late' });
+    await waitFor(() => patched.length >= 1);
+    assert.equal(patched[0].messageId, 'm-late');
+    const card = JSON.stringify(patched[0].card);
+    assert.match(card, /审批已批准/);
+    assert.doesNotMatch(card, /"tag":"button"/);
   } finally {
     remoteApproval.dispose();
   }
