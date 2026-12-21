@@ -265,7 +265,7 @@ export function apply(ctx, rawConfig = {}) {
       registry: getApprovalRegistry().remote,
     });
     // 飞书提问/计划评审 answerer（bridge 覆写路由 guq:* 回调，同审批）
-    const remoteQuestion = createRemoteQuestion(ctx, { im: core, config, ovrRef, log, stateDir });
+    const remoteQuestion = createRemoteQuestion(ctx, { im: core, lark: larkHolder, config, ovrRef, log, stateDir });
     disposers.push(attach(ctx, core, { state, commands, switcher, ensureBinding, remoteApproval, remoteQuestion }));
     disposers.push(() => remoteApproval.dispose());
     disposers.push(() => remoteQuestion.dispose());

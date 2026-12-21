@@ -4,6 +4,48 @@ import assert from 'node:assert/strict';
 import { createRemoteQuestion } from '../lib/remote-question.js';
 import { defaultSessionServices, makeCtx, waitFor } from './helpers.mjs';
 
+function makeQuestionHarness({ timeoutSec = 5, lark = { available: false } } = {}) {
+  const { services } = defaultSessionServices();
+  const ctx = makeCtx(services);
+  const pushed = [];
+  const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
+  const im = {
+    map: {
+      bySessionId: (id) => (id === 's1' ? binding : null),
+      isAllowed: () => true,
+      notifyChatId: 'oc_notify',
+    },
+    getChannel: () => ({}),
+    push: async (platform, chatId, out) => {
+      const messageId = `m-${pushed.length + 1}`;
+      pushed.push({ platform, chatId, out, messageId });
+      return { messageId };
+    },
+    channelsStatus: () => [{ platform: 'feishu', status: { connected: true } }],
+  };
+  const remoteQuestion = createRemoteQuestion(ctx, {
+    im,
+    lark,
+    config: { remoteQuestion: { enabled: true, mode: 'feishu', timeoutSec, targetChatId: '' } },
+    ovrRef: { current: null },
+    log: () => {},
+  });
+  return { ctx, pushed, remoteQuestion };
+}
+
+function makePatchLark() {
+  const patches = [];
+  return {
+    patches,
+    lark: {
+      available: true,
+      patchCard: async (messageId, card) => {
+        patches.push({ messageId, card });
+      },
+    },
+  };
+}
+
 test('提问卡显示会话标题和工作区（绑定/非绑定共用同一渲染）', async () => {
   const { services } = defaultSessionServices();
   const ctx = makeCtx(services);
@@ -53,4 +95,170 @@ test('提问卡显示会话标题和工作区（绑定/非绑定共用同一渲�
   });
   assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
   remoteQuestion.dispose();
+});
+
+test('提问卡选项按钮显示序号', async () => {
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness();
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const buttons = pushed[0].out.buttons;
+    assert.equal(buttons[0].label, '1. 方案A');
+    assert.equal(buttons[1].label, '2. 方案B');
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: buttons[0].id,
+      messageId: pushed[0].messageId,
+    });
+    await pending;
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('飞书回答后原提问卡变为终态，并取消 GUI 端等待', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const original = new AbortController();
+  const req = {
+    agent: { id: 's1' },
+    signal: original.signal,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  let guiSignal = null;
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => {
+    guiSignal = req.signal;
+    return new Promise(() => {});
+  });
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0 && guiSignal);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: card.out.buttons[0].id,
+      messageId: card.messageId,
+    });
+    await waitFor(() => patches.some((p) => p.messageId === card.messageId));
+    assert.notEqual(guiSignal, original.signal);
+    assert.equal(guiSignal.aborted, true);
+    assert.equal(original.signal.aborted, false);
+    const patched = patches.find((p) => p.messageId === card.messageId);
+    assert.equal(patched.card.config.update_multi, true);
+    assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
+    assert.match(JSON.stringify(patched.card), /提问已结束|已在飞书端回答/);
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('GUI 回答后原提问卡也变为终态', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, async () => ({ answers: [{ id: 'q1', selected: ['方案B'] }] }));
+  void pending.catch(() => {});
+  try {
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案B'] }] });
+    await waitFor(() => patches.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    const patched = patches.find((p) => p.messageId === card.messageId);
+    assert.ok(patched);
+    assert.equal(patched.card.config.update_multi, true);
+    assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
+    assert.match(JSON.stringify(patched.card), /已在 DSH 端回答|已在 GUI 端回答/);
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('飞书提问超时后原提问卡标记失效', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ timeoutSec: 0.1, lark });
+  let resolveGui;
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise((resolve) => { resolveGui = resolve; }));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    await waitFor(() => patches.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    const patched = patches.find((p) => p.messageId === card.messageId);
+    assert.equal(patched.card.config.update_multi, true);
+    assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
+    assert.match(JSON.stringify(patched.card), /失效|超时/);
+    resolveGui({ answers: [{ id: 'q1', selected: ['方案B'] }] });
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案B'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('多问全部回答后所有提问卡一起变为终态', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [
+      { id: 'q1', question: '问题一', options: [{ label: 'A' }, { label: 'B' }] },
+      { id: 'q2', question: '问题二', options: [{ label: 'C' }, { label: 'D' }] },
+    ],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.filter((p) => p.out?.buttons?.length).length === 2);
+    const cards = pushed.filter((p) => p.out?.buttons?.length).slice(0, 2);
+    assert.equal(cards[0].out.buttons[0].label, '1. A');
+    assert.equal(cards[0].out.buttons[1].label, '2. B');
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: cards[0].out.buttons[0].id,
+      messageId: cards[0].messageId,
+    });
+    assert.equal(patches.length, 0);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: cards[1].out.buttons[0].id,
+      messageId: cards[1].messageId,
+    });
+    await pending;
+    await waitFor(() => patches.length === 2);
+    assert.deepEqual(new Set(patches.map((p) => p.messageId)), new Set(cards.map((c) => c.messageId)));
+    for (const patch of patches) {
+      assert.equal(patch.card.config.update_multi, true);
+      assert.doesNotMatch(JSON.stringify(patch.card), /"tag":"button"/);
+    }
+  } finally {
+    remoteQuestion.dispose();
+  }
 });
