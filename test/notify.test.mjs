@@ -39,6 +39,8 @@ test('绑定会话的结果卡显示标题、工作区和对应问题', async ()
   assert.match(text, /会话：修复登录超时/);
   assert.match(text, /工作区：dsh-feishu-pilot/);
   assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  const buttons = sent[0].out.buttons ?? [];
+  assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
   bus.dispose();
 });
 
@@ -55,5 +57,20 @@ test('绑定会话的出错通知也显示标题、工作区和对应问题', as
   assert.match(text, /工作区：dsh-feishu-pilot/);
   assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(text, /Agent 出错：boom/);
+  const buttons = sent[0].out.buttons ?? [];
+  assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
+  bus.dispose();
+});
+
+test('绑定会话出错通知在可重试时同时提供重试和切换按钮', async () => {
+  const { session, sent, bus } = setup();
+  bus.lastUserTextFor = () => '继续处理';
+
+  bus.onAgentError({ id: session.id }, new Error('boom'));
+  await waitFor(() => sent.length > 0);
+
+  const ids = (sent[0].out.buttons ?? []).map((b) => b.id);
+  assert.ok(ids.includes('retry:s1'));
+  assert.ok(ids.includes('switch:s1:'));
   bus.dispose();
 });

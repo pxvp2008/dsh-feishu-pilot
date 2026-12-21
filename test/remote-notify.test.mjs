@@ -45,6 +45,9 @@ test('非绑定会话的完成通知带会话标题和工作区', async () => {
   const text = JSON.stringify(cards[0].card);
   assert.match(text, /会话：修复登录超时/);
   assert.match(text, /工作区：dsh-feishu-pilot/);
+  assert.match(text, /切换到该会话/);
+  assert.match(text, /"action":"switch"/);
+  assert.match(text, /"id":"s1"/);
 });
 
 test('非绑定会话的出错通知也带工作区', async () => {
@@ -56,4 +59,7 @@ test('非绑定会话的出错通知也带工作区', async () => {
   assert.match(text, /会话：修复登录超时/);
   assert.match(text, /工作区：dsh-feishu-pilot/);
   assert.match(text, /boom/);
+  assert.match(text, /切换到该会话/);
+  assert.match(text, /"action":"switch"/);
+  assert.match(text, /"id":"s1"/);
 });
