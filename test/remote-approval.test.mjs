@@ -145,6 +145,25 @@ test('飞书端处理后卡片更新失败会补发结果文字', async () => {
   }
 });
 
+test('卡片发送没有 messageId 时，GUI 处理仍补发结果文字', async () => {
+  const { ctx, pushed, remoteApproval } = makeHarness({ pushImpl: async () => ({}) });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  try {
+    let guiResolve = null;
+    const pending = handler(req, () => new Promise((resolve) => { guiResolve = resolve; }));
+    await waitFor(() => pushed.length > 0);
+    guiResolve('allowed-once');
+    assert.equal(await pending, 'allowed-once');
+    await waitFor(() => pushed.length >= 2);
+
+    assert.match(pushed[1].out.text, /审批已批准/);
+    assert.doesNotMatch(pushed[1].out.text, /本卡片已失效/);
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
 test('共享审批登记：一个实例发出的审批可由另一个实例处理', async () => {
   const registry = { records: new Map(), recent: new Map() };
   const a = makeHarness({ registry });

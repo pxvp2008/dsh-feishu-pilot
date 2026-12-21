@@ -4,10 +4,16 @@ import assert from 'node:assert/strict';
 import { createRemoteQuestion } from '../lib/remote-question.js';
 import { defaultSessionServices, makeCtx, waitFor } from './helpers.mjs';
 
-function makeQuestionHarness({ timeoutSec = 5, lark = { available: false } } = {}) {
+function makeQuestionHarness({
+  timeoutSec = 5,
+  lark = { available: false },
+  omitMessageId = false,
+  failPushOn = 0,
+} = {}) {
   const { services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const pushed = [];
+  let pushCount = 0;
   const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
   const im = {
     map: {
@@ -17,9 +23,11 @@ function makeQuestionHarness({ timeoutSec = 5, lark = { available: false } } = {
     },
     getChannel: () => ({}),
     push: async (platform, chatId, out) => {
+      pushCount += 1;
+      if (failPushOn && pushCount === failPushOn) throw new Error('push failed');
       const messageId = `m-${pushed.length + 1}`;
       pushed.push({ platform, chatId, out, messageId });
-      return { messageId };
+      return omitMessageId ? {} : { messageId };
     },
     channelsStatus: () => [{ platform: 'feishu', status: { connected: true } }],
   };
@@ -266,9 +274,9 @@ test('多问每答完一问即关闭对应卡片，全部答完后保留各题�
     assert.deepEqual(new Set(patches.map((p) => p.messageId)), new Set(cards.map((c) => c.messageId)));
     const finalPatch = (card) => patches.filter((p) => p.messageId === card.messageId).at(-1);
     assert.match(JSON.stringify(finalPatch(cards[0]).card), /问题 1\/2/);
-    assert.match(JSON.stringify(finalPatch(cards[0]).card), /A/);
+    assert.match(JSON.stringify(finalPatch(cards[0]).card), /已选择「A」/);
     assert.match(JSON.stringify(finalPatch(cards[1]).card), /问题 2\/2/);
-    assert.match(JSON.stringify(finalPatch(cards[1]).card), /C/);
+    assert.match(JSON.stringify(finalPatch(cards[1]).card), /已选择「C」/);
     assert.equal(pushed.length, 2);
     for (const patch of patches) {
       assert.equal(patch.card.config.update_multi, true);
@@ -447,6 +455,146 @@ test('提问卡更新失败时补发带答案的文字兜底', async () => {
     assert.match(fallback, /已选择「方案A」/);
     assert.doesNotMatch(fallback, /本卡片已失效/);
     assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('多问部分作答后由 GUI 补完，已答题卡仍保留所选答案', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [
+      { id: 'q1', question: '问题一', options: [{ label: 'A' }, { label: 'B' }] },
+      { id: 'q2', question: '问题二', options: [{ label: 'C' }, { label: 'D' }] },
+    ],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  let guiResolve = null;
+  const pending = handler(req, () => new Promise((resolve) => { guiResolve = resolve; }));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.filter((p) => p.out?.buttons?.length).length === 2);
+    const cards = pushed.filter((p) => p.out?.buttons?.length).slice(0, 2);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: cards[0].out.buttons[0].id,
+      messageId: cards[0].messageId,
+    });
+    await waitFor(() => patches.some((p) => p.messageId === cards[0].messageId && /问题已作答/.test(JSON.stringify(p.card))));
+
+    guiResolve({ answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['C'] }] });
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['C'] }] });
+    await waitFor(() => patches.some((p) => p.messageId === cards[1].messageId));
+
+    const final1 = patches.filter((p) => p.messageId === cards[0].messageId).at(-1);
+    const final2 = patches.filter((p) => p.messageId === cards[1].messageId).at(-1);
+    assert.match(JSON.stringify(final1.card), /已选择「A」/);
+    assert.match(JSON.stringify(final1.card), /其余问题已在 GUI 端回答/);
+    assert.match(JSON.stringify(final2.card), /已在 GUI 端回答/);
+    assert.doesNotMatch(JSON.stringify(final1.card), /本卡片已失效/);
+    assert.equal(pushed.length, 2);
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('多问部分作答后超时，已答题卡仍保留所选答案', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark, timeoutSec: 0.2 });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [
+      { id: 'q1', question: '问题一', options: [{ label: 'A' }, { label: 'B' }] },
+      { id: 'q2', question: '问题二', options: [{ label: 'C' }, { label: 'D' }] },
+    ],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  let guiResolve = null;
+  const pending = handler(req, () => new Promise((resolve) => { guiResolve = resolve; }));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.filter((p) => p.out?.buttons?.length).length === 2);
+    const cards = pushed.filter((p) => p.out?.buttons?.length).slice(0, 2);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: cards[0].out.buttons[0].id,
+      messageId: cards[0].messageId,
+    });
+    await waitFor(() => patches.some((p) => p.messageId === cards[0].messageId && /问题已作答/.test(JSON.stringify(p.card))));
+    await waitFor(() => patches.some((p) => p.messageId === cards[1].messageId && /提问已超时/.test(JSON.stringify(p.card))));
+
+    const final1 = patches.filter((p) => p.messageId === cards[0].messageId).at(-1);
+    const final2 = patches.filter((p) => p.messageId === cards[1].messageId).at(-1);
+    assert.match(JSON.stringify(final1.card), /已选择「A」/);
+    assert.match(JSON.stringify(final1.card), /剩余问题请在 GUI 端继续/);
+    assert.match(JSON.stringify(final2.card), /提问已超时/);
+    assert.doesNotMatch(JSON.stringify(final1.card), /本卡片已失效/);
+    assert.equal(pushed.length, 2);
+
+    guiResolve({ answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['C'] }] });
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['A'] }, { id: 'q2', selected: ['C'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('提问卡发送没有 messageId 时仍发送答案文字兜底', async () => {
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ omitMessageId: true });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: card.out.buttons[0].id,
+      messageId: card.messageId,
+    });
+    await waitFor(() => pushed.length >= 2);
+
+    assert.match(pushed.at(-1).out.text, /已选择「方案A」/);
+    assert.doesNotMatch(pushed.at(-1).out.text, /本卡片已失效/);
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('部分提问卡发送失败且 lark 不可用时只补一条未完整发送提示', async () => {
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ failPushOn: 2 });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [
+      { id: 'q1', question: '问题一', options: [{ label: 'A' }, { label: 'B' }] },
+      { id: 'q2', question: '问题二', options: [{ label: 'C' }, { label: 'D' }] },
+    ],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length >= 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    assert.equal(pushed.length, 2);
+    assert.match(pushed[1].out.text, /未完整发送/);
   } finally {
     remoteQuestion.dispose();
   }
