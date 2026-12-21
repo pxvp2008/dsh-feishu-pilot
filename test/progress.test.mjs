@@ -43,7 +43,7 @@ test('进度卡显示会话标题、工作区，并把绑定会话的问题同�
   progress.dispose();
 });
 
-test('运行中的进度卡带停止按钮，任务结束后移除', async () => {
+test('运行中的进度卡带停止和切换按钮，任务结束后保留切换按钮', async () => {
   const { session, services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const binding = { platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false };
@@ -67,11 +67,16 @@ test('运行中的进度卡带停止按钮，任务结束后移除', async () =>
   assert.match(running, /停止任务/);
   assert.match(running, /"action":"stop"/);
   assert.match(running, /"id":"s1"/);
+  assert.match(running, /切换到该会话/);
+  assert.match(running, /"action":"switch"/);
 
   await emit(ctx, 'session/event', session, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
   const terminal = JSON.stringify(patched.at(-1));
   assert.doesNotMatch(terminal, /停止任务/);
   assert.doesNotMatch(terminal, /"action":"stop"/);
+  assert.match(terminal, /切换到该会话/);
+  assert.match(terminal, /"action":"switch"/);
+  assert.match(terminal, /"id":"s1"/);
 
   progress.dispose();
 });
