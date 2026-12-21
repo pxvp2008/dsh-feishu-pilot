@@ -73,6 +73,78 @@ test('非绑定会话的审批卡显示会话标题和工作区', async () => {
   remoteApproval.dispose();
 });
 
+test('飞书端批准成功后只更新原卡片，不再发文字回执', async () => {
+  const patched = [];
+  const { ctx, pushed, remoteApproval } = makeHarness({
+    lark: {
+      available: true,
+      patchCard: async (messageId, card) => {
+        patched.push({ messageId, card });
+      },
+    },
+  });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  const pending = handler(req, () => new Promise(() => {}));
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed[0].out;
+    await remoteApproval.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_notify',
+      userId: 'u1',
+      userName: '小明',
+      data: card.buttons[0].id,
+      messageId: pushed[0].messageId,
+    });
+    assert.equal(await pending, 'allowed-once');
+    await waitFor(() => patched.length > 0);
+
+    assert.equal(pushed.length, 1);
+    const text = JSON.stringify(patched[0].card);
+    assert.match(text, /审批已批准/);
+    assert.match(text, /小明/);
+    assert.match(text, /任务继续执行/);
+    assert.doesNotMatch(text, /本卡片已失效/);
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
+test('飞书端处理后卡片更新失败会补发结果文字', async () => {
+  const { ctx, pushed, remoteApproval } = makeHarness({
+    lark: {
+      available: true,
+      patchCard: async () => {
+        throw new Error('patch failed');
+      },
+    },
+  });
+  const handler = ctx.handlersOf('approval/request')[0];
+  const req = { agent: { id: 's1' }, toolName: 'pwsh', callId: 'c1', reason: '测试', signal: undefined };
+  const pending = handler(req, () => new Promise(() => {}));
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed[0].out;
+    await remoteApproval.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_notify',
+      userId: 'u1',
+      userName: '小明',
+      data: card.buttons[0].id,
+      messageId: pushed[0].messageId,
+    });
+    assert.equal(await pending, 'allowed-once');
+    await waitFor(() => pushed.length >= 2);
+
+    const fallback = pushed[1].out.text;
+    assert.match(fallback, /已由 小明 在飞书端批准/);
+    assert.doesNotMatch(fallback, /本卡片已失效/);
+  } finally {
+    remoteApproval.dispose();
+  }
+});
+
 test('共享审批登记：一个实例发出的审批可由另一个实例处理', async () => {
   const registry = { records: new Map(), recent: new Map() };
   const a = makeHarness({ registry });
@@ -217,9 +289,9 @@ test('GUI 处理审批不等待飞书卡片推送完成', async () => {
   }
 });
 
-test('审批超时后飞书卡片更新为已失效并去掉按钮', async () => {
+test('审批超时后飞书卡片更新为已超时并去掉按钮', async () => {
   const patched = [];
-  const { ctx, remoteApproval } = makeHarness({
+  const { ctx, pushed, remoteApproval } = makeHarness({
     timeoutSec: 0.1,
     lark: {
       available: true,
@@ -234,9 +306,10 @@ test('审批超时后飞书卡片更新为已失效并去掉按钮', async () =>
     void handler(req, () => new Promise(() => {}));
     await waitFor(() => patched.length >= 1);
     const card = JSON.stringify(patched[0].card);
-    assert.match(card, /审批已失效/);
-    assert.match(card, /飞书卡片已失效/);
+    assert.match(card, /审批已超时/);
+    assert.doesNotMatch(card, /失效/);
     assert.doesNotMatch(card, /"tag":"button"/);
+    assert.equal(pushed.length, 1);
   } finally {
     remoteApproval.dispose();
   }
@@ -270,6 +343,7 @@ test('GUI 已处理时，仍在推送中的审批卡随后到达也会被置为�
     const card = JSON.stringify(patched[0].card);
     assert.match(card, /审批已批准/);
     assert.doesNotMatch(card, /"tag":"button"/);
+    assert.doesNotMatch(card, /本卡片已失效/);
   } finally {
     remoteApproval.dispose();
   }
