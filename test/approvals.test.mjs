@@ -229,6 +229,20 @@ test('飞书端处理后卡片更新失败会补发结果文字', async () => {
   }
 });
 
+test('卡片发送没有 messageId 时，GUI 处理仍补发结果文字', async () => {
+  const { manager, binding, sent } = setup({ sendImpl: async () => ({}) });
+  try {
+    const pending = manager.prompt(makeReq(), binding, async () => 'allowed-once');
+    assert.equal(await pending, 'allowed-once');
+    await waitFor(() => sent.length >= 2);
+
+    assert.match(sent[1].out.text, /已在 DSH 端批准/);
+    assert.doesNotMatch(sent[1].out.text, /本卡片已失效/);
+  } finally {
+    manager.dispose();
+  }
+});
+
 test('飞书端处理后，DSH 端待审批请求被取消以同步界面状态', async () => {
   const { manager, binding, sent } = setup();
   const original = new AbortController();
