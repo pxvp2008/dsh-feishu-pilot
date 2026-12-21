@@ -155,10 +155,13 @@ test('飞书回答后原提问卡变为终态，并取消 GUI 端等待', async 
     assert.notEqual(guiSignal, original.signal);
     assert.equal(guiSignal.aborted, true);
     assert.equal(original.signal.aborted, false);
+    assert.equal(pushed.length, 1);
     const patched = patches.find((p) => p.messageId === card.messageId);
     assert.equal(patched.card.config.update_multi, true);
     assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
-    assert.match(JSON.stringify(patched.card), /提问已结束|已在飞书端回答/);
+    assert.match(JSON.stringify(patched.card), /AI 提问已结束/);
+    assert.match(JSON.stringify(patched.card), /方案A/);
+    assert.doesNotMatch(JSON.stringify(patched.card), /本卡片已失效/);
     assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
   } finally {
     remoteQuestion.dispose();
@@ -182,15 +185,17 @@ test('GUI 回答后原提问卡也变为终态', async () => {
     const card = pushed.find((p) => p.out?.buttons?.length);
     const patched = patches.find((p) => p.messageId === card.messageId);
     assert.ok(patched);
+    assert.equal(pushed.length, 1);
     assert.equal(patched.card.config.update_multi, true);
     assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
-    assert.match(JSON.stringify(patched.card), /已在 DSH 端回答|已在 GUI 端回答/);
+    assert.match(JSON.stringify(patched.card), /已在 GUI 端回答/);
+    assert.doesNotMatch(JSON.stringify(patched.card), /本卡片已失效/);
   } finally {
     remoteQuestion.dispose();
   }
 });
 
-test('飞书提问超时后原提问卡标记失效', async () => {
+test('飞书提问超时后原提问卡标记为超时', async () => {
   const { patches, lark } = makePatchLark();
   const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ timeoutSec: 0.1, lark });
   let resolveGui;
@@ -209,7 +214,9 @@ test('飞书提问超时后原提问卡标记失效', async () => {
     const patched = patches.find((p) => p.messageId === card.messageId);
     assert.equal(patched.card.config.update_multi, true);
     assert.doesNotMatch(JSON.stringify(patched.card), /"tag":"button"/);
-    assert.match(JSON.stringify(patched.card), /失效|超时/);
+    assert.match(JSON.stringify(patched.card), /提问已超时/);
+    assert.doesNotMatch(JSON.stringify(patched.card), /失效/);
+    assert.equal(pushed.length, 1);
     resolveGui({ answers: [{ id: 'q1', selected: ['方案B'] }] });
     assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案B'] }] });
   } finally {
@@ -217,7 +224,7 @@ test('飞书提问超时后原提问卡标记失效', async () => {
   }
 });
 
-test('多问每答完一问即关闭对应卡片，全部答完后统一终态', async () => {
+test('多问每答完一问即关闭对应卡片，全部答完后保留各题答案', async () => {
   const { patches, lark } = makePatchLark();
   const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
   const req = {
@@ -257,10 +264,189 @@ test('多问每答完一问即关闭对应卡片，全部答完后统一终态',
     await pending;
     await waitFor(() => cards.every((c) => patches.some((p) => p.messageId === c.messageId && /AI 提问已结束/.test(JSON.stringify(p.card)))));
     assert.deepEqual(new Set(patches.map((p) => p.messageId)), new Set(cards.map((c) => c.messageId)));
+    const finalPatch = (card) => patches.filter((p) => p.messageId === card.messageId).at(-1);
+    assert.match(JSON.stringify(finalPatch(cards[0]).card), /问题 1\/2/);
+    assert.match(JSON.stringify(finalPatch(cards[0]).card), /A/);
+    assert.match(JSON.stringify(finalPatch(cards[1]).card), /问题 2\/2/);
+    assert.match(JSON.stringify(finalPatch(cards[1]).card), /C/);
+    assert.equal(pushed.length, 2);
     for (const patch of patches) {
       assert.equal(patch.card.config.update_multi, true);
       assert.doesNotMatch(JSON.stringify(patch.card), /"tag":"button"/);
     }
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('自定义文本回答只更新原卡并保留回答', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    const custom = card.out.buttons.find((b) => b.id.endsWith(':custom'));
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: custom.id,
+      messageId: card.messageId,
+    });
+    assert.equal(pushed.length, 2); // 原卡 + 等待自定义文本的提示
+
+    const handled = await remoteQuestion.onInbound({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      userName: 'me',
+      text: '按备份方案执行',
+    });
+    assert.equal(handled.handled, true);
+    assert.deepEqual(await pending, {
+      answers: [{ id: 'q1', selected: [], custom: '按备份方案执行' }],
+    });
+    await waitFor(() => patches.some((p) => /按备份方案执行/.test(JSON.stringify(p.card))));
+
+    const finalCard = JSON.stringify(patches.at(-1).card);
+    assert.match(finalCard, /按备份方案执行/);
+    assert.equal(pushed.length, 2);
+    assert.doesNotMatch(finalCard, /本卡片已失效/);
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('多选编号回答只更新原卡并保留所选选项', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{
+      id: 'q1',
+      question: '选哪些？',
+      multiSelect: true,
+      options: [{ label: '方案A' }, { label: '方案B' }],
+    }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    const multi = card.out.buttons.find((b) => b.id.endsWith(':multi'));
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: multi.id,
+      messageId: card.messageId,
+    });
+    const handled = await remoteQuestion.onInbound({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      userName: 'me',
+      text: '1,2',
+    });
+    assert.equal(handled.handled, true);
+    assert.deepEqual(await pending, {
+      answers: [{ id: 'q1', selected: ['方案A', '方案B'] }],
+    });
+    await waitFor(() => patches.some((p) => /方案A、方案B/.test(JSON.stringify(p.card))));
+
+    const finalCard = JSON.stringify(patches.at(-1).card);
+    assert.match(finalCard, /方案A、方案B/);
+    assert.equal(pushed.length, 2);
+    assert.doesNotMatch(finalCard, /本卡片已失效/);
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('计划评审选项回答后卡片保留中文结果', async () => {
+  const { patches, lark } = makePatchLark();
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{
+      id: 'plan',
+      question: '是否批准计划？',
+      detail: '计划步骤',
+      intent: { kind: 'plan-review', approve: 'Approve' },
+      options: [{ label: 'Approve' }, { label: 'Keep planning' }, { label: 'Reject' }],
+    }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    assert.equal(card.out.buttons[0].label, '1. ✅ 批准并执行');
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: card.out.buttons[0].id,
+      messageId: card.messageId,
+    });
+    await waitFor(() => patches.some((p) => /批准并执行/.test(JSON.stringify(p.card))));
+
+    const finalCard = JSON.stringify(patches.at(-1).card);
+    assert.match(finalCard, /批准并执行/);
+    assert.doesNotMatch(finalCard, /"Approve"/);
+    assert.equal(pushed.length, 1);
+    assert.doesNotMatch(finalCard, /本卡片已失效/);
+    assert.deepEqual(await pending, { answers: [{ id: 'plan', selected: ['Approve'] }] });
+  } finally {
+    remoteQuestion.dispose();
+  }
+});
+
+test('提问卡更新失败时补发带答案的文字兜底', async () => {
+  const lark = {
+    available: true,
+    patchCard: async () => {
+      throw new Error('patch failed');
+    },
+  };
+  const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
+  const req = {
+    agent: { id: 's1' },
+    signal: undefined,
+    questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '方案A' }, { label: '方案B' }] }],
+  };
+  const handler = ctx.handlersOf('user-questions/request')[0];
+  const pending = handler(req, () => new Promise(() => {}));
+  void pending.catch(() => {});
+  try {
+    await waitFor(() => pushed.length > 0);
+    const card = pushed.find((p) => p.out?.buttons?.length);
+    await remoteQuestion.onCallback({
+      platform: 'feishu',
+      chatId: 'oc_chat',
+      userId: 'u1',
+      data: card.out.buttons[0].id,
+      messageId: card.messageId,
+    });
+    await waitFor(() => pushed.length >= 2);
+
+    const fallback = pushed.at(-1).out.text;
+    assert.match(fallback, /已选择「方案A」/);
+    assert.doesNotMatch(fallback, /本卡片已失效/);
+    assert.deepEqual(await pending, { answers: [{ id: 'q1', selected: ['方案A'] }] });
   } finally {
     remoteQuestion.dispose();
   }
