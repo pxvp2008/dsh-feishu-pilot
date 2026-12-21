@@ -41,8 +41,7 @@ test('绑定会话的结果卡显示标题、工作区和对应问题', async ()
   assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.equal(sent[0].out.title, '📋 任务结果');
   assert.equal(sent[0].out.template, 'green');
-  const buttons = sent[0].out.buttons ?? [];
-  assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
+  assert.deepEqual(sent[0].out.buttons ?? [], []);
   bus.dispose();
 });
 
@@ -61,6 +60,7 @@ test('绑定会话的失败结果卡使用红色结果卡模板', async () => {
 
 test('绑定会话结果卡的交互卡发送失败时回退纯文本', async () => {
   const { session, ctx, binding, bus } = setup();
+  bus.lastUserTextFor = () => '可以重试';
   const attempts = [];
   const originalSend = bus.send;
   bus.send = async (chat, out) => {
@@ -71,14 +71,14 @@ test('绑定会话结果卡的交互卡发送失败时回退纯文本', async ()
   await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
   await emit(ctx, 'session/event', session, userMessageEvent());
 
-  await bus.handleTurnEnd(binding, { reason: { kind: 'completed' } });
+  await bus.handleTurnEnd(binding, { reason: { kind: 'error' } });
 
   assert.equal(attempts.length, 2);
   assert.ok(attempts[0].buttons?.length);
   assert.equal(attempts[1].buttons, undefined);
   assert.equal(attempts[1].title, undefined);
   assert.equal(attempts[1].template, undefined);
-  assert.match(attempts[1].text, /任务完成/);
+  assert.match(attempts[1].text, /任务失败/);
   bus.dispose();
 });
 
@@ -95,13 +95,13 @@ test('绑定会话的出错通知也显示标题、工作区和对应问题', as
   assert.match(text, /工作区：dsh-feishu-pilot/);
   assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
   assert.match(text, /Agent 出错：boom/);
-  const buttons = sent[0].out.buttons ?? [];
-  assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
+  assert.deepEqual(sent[0].out.buttons ?? [], []);
   bus.dispose();
 });
 
 test('绑定会话出错通知的交互卡发送失败时回退纯文本', async () => {
   const { session, bus } = setup();
+  bus.lastUserTextFor = () => '可以重试';
   const attempts = [];
   const originalSend = bus.send;
   bus.send = async (chat, out) => {
@@ -123,7 +123,7 @@ test('绑定会话出错通知的交互卡发送失败时回退纯文本', async
   bus.dispose();
 });
 
-test('绑定会话出错通知在可重试时同时提供重试和切换按钮', async () => {
+test('绑定会话出错通知在可重试时只提供重试按钮', async () => {
   const { session, sent, bus } = setup();
   bus.lastUserTextFor = () => '继续处理';
 
@@ -132,6 +132,6 @@ test('绑定会话出错通知在可重试时同时提供重试和切换按钮',
 
   const ids = (sent[0].out.buttons ?? []).map((b) => b.id);
   assert.ok(ids.includes('retry:s1'));
-  assert.ok(ids.includes('switch:s1:'));
+  assert.equal(ids.includes('switch:s1:'), false);
   bus.dispose();
 });
