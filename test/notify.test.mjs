@@ -59,6 +59,29 @@ test('绑定会话的失败结果卡使用红色结果卡模板', async () => {
   bus.dispose();
 });
 
+test('绑定会话结果卡的交互卡发送失败时回退纯文本', async () => {
+  const { session, ctx, binding, bus } = setup();
+  const attempts = [];
+  const originalSend = bus.send;
+  bus.send = async (chat, out) => {
+    attempts.push(out);
+    if (out.buttons) throw new Error('interactive card rejected');
+    await originalSend(chat, out);
+  };
+  await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
+  await emit(ctx, 'session/event', session, userMessageEvent());
+
+  await bus.handleTurnEnd(binding, { reason: { kind: 'completed' } });
+
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].buttons?.length);
+  assert.equal(attempts[1].buttons, undefined);
+  assert.equal(attempts[1].title, undefined);
+  assert.equal(attempts[1].template, undefined);
+  assert.match(attempts[1].text, /任务完成/);
+  bus.dispose();
+});
+
 test('绑定会话的出错通知也显示标题、工作区和对应问题', async () => {
   const { session, ctx, sent, bus } = setup();
   await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
@@ -74,6 +97,29 @@ test('绑定会话的出错通知也显示标题、工作区和对应问题', as
   assert.match(text, /Agent 出错：boom/);
   const buttons = sent[0].out.buttons ?? [];
   assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
+  bus.dispose();
+});
+
+test('绑定会话出错通知的交互卡发送失败时回退纯文本', async () => {
+  const { session, bus } = setup();
+  const attempts = [];
+  const originalSend = bus.send;
+  bus.send = async (chat, out) => {
+    attempts.push(out);
+    if (out.buttons) throw new Error('interactive card rejected');
+    await originalSend(chat, out);
+  };
+
+  bus.onAgentError({ id: session.id }, new Error('boom'));
+  await waitFor(() => attempts.length > 0);
+  await waitFor(() => attempts.length > 1, 300);
+
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].buttons?.length);
+  assert.equal(attempts[1].buttons, undefined);
+  assert.equal(attempts[1].title, undefined);
+  assert.equal(attempts[1].template, undefined);
+  assert.match(attempts[1].text, /Agent 出错：boom/);
   bus.dispose();
 });
 
