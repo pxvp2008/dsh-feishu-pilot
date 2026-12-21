@@ -39,8 +39,23 @@ test('绑定会话的结果卡显示标题、工作区和对应问题', async ()
   assert.match(text, /会话：修复登录超时/);
   assert.match(text, /工作区：dsh-feishu-pilot/);
   assert.match(text, new RegExp(`问题：${PROMPT.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.equal(sent[0].out.title, '📋 任务结果');
+  assert.equal(sent[0].out.template, 'green');
   const buttons = sent[0].out.buttons ?? [];
   assert.ok(buttons.some((b) => b.id === 'switch:s1:' && b.label.includes('切换到该会话')));
+  bus.dispose();
+});
+
+test('绑定会话的失败结果卡使用红色结果卡模板', async () => {
+  const { session, ctx, sent, bus } = setup();
+  await emit(ctx, 'session/event', session, { type: 'turn/start', data: { turn: 1 } });
+  await emit(ctx, 'session/event', session, userMessageEvent());
+
+  await bus.handleTurnEnd({ platform: 'feishu', chatId: 'oc_chat', sessionId: 's1', muted: false },
+    { reason: { kind: 'error' } });
+
+  assert.equal(sent[0].out.title, '📋 任务结果');
+  assert.equal(sent[0].out.template, 'red');
   bus.dispose();
 });
 
