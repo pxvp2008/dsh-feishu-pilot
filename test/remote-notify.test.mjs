@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createRemoteNotify } from '../lib/remote-notify.js';
 import { defaultSessionServices, emit, makeCtx, userMessageEvent, waitFor } from './helpers.mjs';
 
-function setup() {
+function setup({ includeBound = false } = {}) {
   const { session, services } = defaultSessionServices();
   const ctx = makeCtx(services);
   const cards = [];
@@ -15,8 +15,16 @@ function setup() {
       return 'm1';
     },
   };
+  const binding = {
+    platform: 'feishu', chatId: 'oc_notify', sessionId: session.id, chatType: 'private', muted: false,
+  };
   const im = {
-    map: { bySessionId: () => null, notifyChatId: 'oc_notify', isOnline: () => false },
+    map: {
+      get: (platform, chatId) => (platform === 'feishu' && chatId === 'oc_notify' && includeBound ? binding : null),
+      bySessionId: (id) => (includeBound && id === session.id ? binding : null),
+      notifyChatId: 'oc_notify',
+      isOnline: () => false,
+    },
     getChannel: () => ({}),
     push: async () => {},
     channelsStatus: () => [{ platform: 'feishu', status: { connected: true } }],
@@ -24,7 +32,7 @@ function setup() {
   const notify = createRemoteNotify(ctx, {
     im,
     lark,
-    config: { notify: { enabled: true } },
+    config: { notify: { enabled: true, includeBound } },
     ovrRef: { current: null },
     log: () => {},
   });
@@ -62,4 +70,15 @@ test('非绑定会话的出错通知也带工作区', async () => {
   assert.match(text, /切换到该会话/);
   assert.match(text, /"action":"switch"/);
   assert.match(text, /"id":"s1"/);
+});
+
+test('已绑定会话的出错通知即使 includeBound=true 也不带切换按钮', async () => {
+  const { session, ctx, cards } = setup({ includeBound: true });
+  await emit(ctx, 'agent/error', { agent: { id: session.id }, error: new Error('boom') });
+  await waitFor(() => cards.length > 0);
+
+  const text = JSON.stringify(cards[0].card);
+  assert.match(text, /boom/);
+  assert.doesNotMatch(text, /切换到该会话/);
+  assert.doesNotMatch(text, /"action":"switch"/);
 });
