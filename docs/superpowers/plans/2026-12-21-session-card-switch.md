@@ -1,5 +1,7 @@
 # 会话卡片一键切换 Implementation Plan
 
+> 后续变更（2026-12-21）：绑定会话的进度/结果/出错卡已移除切换按钮，只保留非绑定通知卡；相关待办见 `docs/superpowers/plans/2026-12-21-interaction-card-feedback-cleanup.md`。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在指向某个会话的飞书进度/通知卡片上增加「🖥 切换到该会话」，点击后直接换绑当前飞书聊天到该会话并让 GUI 跟随，不再经过 `/ws` 两级选择。
