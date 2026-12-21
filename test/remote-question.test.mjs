@@ -217,7 +217,7 @@ test('飞书提问超时后原提问卡标记失效', async () => {
   }
 });
 
-test('多问全部回答后所有提问卡一起变为终态', async () => {
+test('多问每答完一问即关闭对应卡片，全部答完后统一终态', async () => {
   const { patches, lark } = makePatchLark();
   const { ctx, pushed, remoteQuestion } = makeQuestionHarness({ lark });
   const req = {
@@ -243,7 +243,10 @@ test('多问全部回答后所有提问卡一起变为终态', async () => {
       data: cards[0].out.buttons[0].id,
       messageId: cards[0].messageId,
     });
-    assert.equal(patches.length, 0);
+    await waitFor(() => patches.some((p) => p.messageId === cards[0].messageId && /问题已作答/.test(JSON.stringify(p.card))));
+    const partialPatch = patches.find((p) => p.messageId === cards[0].messageId);
+    assert.doesNotMatch(JSON.stringify(partialPatch.card), /"tag":"button"/);
+    assert.match(JSON.stringify(partialPatch.card), /问题 1\/2 已回答/);
     await remoteQuestion.onCallback({
       platform: 'feishu',
       chatId: 'oc_chat',
@@ -252,7 +255,7 @@ test('多问全部回答后所有提问卡一起变为终态', async () => {
       messageId: cards[1].messageId,
     });
     await pending;
-    await waitFor(() => patches.length === 2);
+    await waitFor(() => cards.every((c) => patches.some((p) => p.messageId === c.messageId && /AI 提问已结束/.test(JSON.stringify(p.card)))));
     assert.deepEqual(new Set(patches.map((p) => p.messageId)), new Set(cards.map((c) => c.messageId)));
     for (const patch of patches) {
       assert.equal(patch.card.config.update_multi, true);
