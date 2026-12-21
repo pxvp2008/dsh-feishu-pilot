@@ -81,7 +81,9 @@ test('DSH 端先处理审批后，飞书原卡片更新为已处理并去掉按�
     const card = JSON.stringify(patched[0].card);
     assert.match(card, /"update_multi":true/);
     assert.match(card, /审批已批准/);
-    assert.match(card, /已在 DSH 端处理/);
+    assert.match(card, /已在 DSH 端批准/);
+    assert.match(card, /任务继续执行/);
+    assert.doesNotMatch(card, /本卡片已失效/);
     assert.doesNotMatch(card, /"tag":"button"/);
   } finally {
     manager.dispose();
@@ -101,7 +103,9 @@ test('飞书端处理审批后，原卡片也更新为已处理', async () => {
     const card = JSON.stringify(patched[0].card);
     assert.match(card, /"update_multi":true/);
     assert.match(card, /审批已批准/);
-    assert.match(card, /已在飞书端处理/);
+    assert.match(card, /已由 u1 在飞书端批准/);
+    assert.match(card, /任务继续执行/);
+    assert.doesNotMatch(card, /本卡片已失效/);
     assert.doesNotMatch(card, /"tag":"button"/);
   } finally {
     manager.dispose();
@@ -190,7 +194,7 @@ test('多个审批同时挂起时，按审批 ID 响应不会串审批', async (
   }
 });
 
-test('飞书卡片更新失败时，DSH 端处理仍补发失效提示', async () => {
+test('飞书卡片更新失败时，DSH 端处理仍补发结果文字', async () => {
   const { manager, binding, sent } = setup({ patchFails: true });
   try {
     const pending = manager.prompt(makeReq(), binding, async () => 'allowed-once');
@@ -198,8 +202,28 @@ test('飞书卡片更新失败时，DSH 端处理仍补发失效提示', async (
     await waitFor(() => sent.length === 2);
 
     assert.equal(sent.length, 2);
-    assert.match(sent[1].out.text, /已在 DSH 端处理/);
-    assert.match(sent[1].out.text, /本卡片已失效/);
+    assert.match(sent[1].out.text, /已在 DSH 端批准/);
+    assert.match(sent[1].out.text, /任务继续执行/);
+    assert.doesNotMatch(sent[1].out.text, /本卡片已失效/);
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('飞书端处理后卡片更新失败会补发结果文字', async () => {
+  const { manager, binding, sent } = setup({ patchFails: true });
+  try {
+    const pending = manager.prompt(makeReq(), binding, () => new Promise(() => {}));
+    await waitFor(() => sent.length > 0);
+    const id = sent[0].out.buttons[0].id.split(':')[1];
+    assert.equal(manager.respond(id, 'yes', {
+      platform: 'feishu', userId: 'u1', userName: 'me',
+    }), 'accepted');
+    assert.equal(await pending, 'allowed-once');
+    await waitFor(() => sent.length >= 2);
+
+    assert.match(sent[1].out.text, /已由 me 在飞书端批准/);
+    assert.doesNotMatch(sent[1].out.text, /本卡片已失效/);
   } finally {
     manager.dispose();
   }
@@ -260,7 +284,7 @@ test('GUI 处理审批不等待飞书卡片推送完成', async () => {
   }
 });
 
-test('审批超时后飞书卡片更新为已失效并去掉按钮', async () => {
+test('审批超时后飞书卡片更新为超时并去掉按钮', async () => {
   const { manager, binding, sent, patched } = setup();
   manager.timeoutSec = 0.05;
   manager.pendingMaxSec = 10;
@@ -269,9 +293,30 @@ test('审批超时后飞书卡片更新为已失效并去掉按钮', async () =>
     await waitFor(() => sent.length >= 1);
     await waitFor(() => patched.length >= 1);
     const card = JSON.stringify(patched[0].card);
-    assert.match(card, /审批已失效/);
-    assert.match(card, /飞书卡片已失效/);
+    assert.match(card, /审批已超时/);
+    assert.doesNotMatch(card, /失效/);
     assert.doesNotMatch(card, /"tag":"button"/);
+    assert.equal(sent.length, 1);
+  } finally {
+    manager.dispose();
+  }
+});
+
+test('等待超时自动拒绝会更新原卡片而不是另发文字', async () => {
+  const { manager, binding, sent, patched } = setup();
+  manager.timeoutSec = 0.02;
+  manager.pendingMaxSec = 0.04;
+  try {
+    const pending = manager.prompt(makeReq(), binding, () => new Promise(() => {}));
+    await waitFor(() => patched.length >= 1);
+    await waitFor(() => patched.length >= 2, 1000);
+
+    const finalCard = JSON.stringify(patched.at(-1).card);
+    assert.match(finalCard, /审批已拒绝/);
+    assert.match(finalCard, /超时未响应/);
+    assert.doesNotMatch(finalCard, /本卡片已失效/);
+    assert.equal(sent.length, 1);
+    assert.equal(await pending, 'rejected');
   } finally {
     manager.dispose();
   }
