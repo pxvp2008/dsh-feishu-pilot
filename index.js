@@ -13,6 +13,7 @@ import { PKG_NAME, migrateLegacyStateDir, stateDirOf } from './lib/identity.js';
 import { attach } from './lib/bridge.js';
 import { createSwitcher } from './lib/switcher.js';
 import { createCommands } from './lib/commands.js';
+import { createSessionSwitch } from './lib/session-switch.js';
 import { createCards, createLarkClient } from './lib/cards.js';
 import { createNav, installRpc, NAV_CHANNEL } from './lib/nav.js';
 import { ensureBinding } from './lib/reconcile.js';
@@ -22,6 +23,7 @@ import { createRemoteApproval } from './lib/remote-approval.js';
 import { createRemoteQuestion } from './lib/remote-question.js';
 import { createSendToolDefinition } from './lib/send-tool.js';
 import { loadOverrides, applyOverrides } from './lib/im-overrides.js';
+import { getApprovalRegistry } from './lib/approval-registry.js';
 import { ensureFeishuWorkspace, DEFAULT_FEISHU_WS, resolveFeishuWsDir } from './lib/feishu-workspace.js';
 import { bootstrapCore, bootstrapFeishu } from './lib/boot.js';
 
@@ -206,6 +208,7 @@ export function apply(ctx, rawConfig = {}) {
   const nav = createNav({ state });
   const switcher = createSwitcher(ctx, { state, im, cards, nav, config, log });
   const commands = createCommands(ctx, { state, im, switcher, cards, nav, feishuWsPath });
+  const sessionSwitch = createSessionSwitch(ctx, { state, im, switcher, cards, nav });
 
   // 降级工具随时可注册（seams 缺失时立即注册；seams 后到时也可补桥）。
   // tools 是宿主服务、本 fiber 未声明 ⇒ 裸访问抛 "without inject"（e2e 全局 provide 会掩盖）
@@ -231,6 +234,11 @@ export function apply(ctx, rawConfig = {}) {
     if (wired) return;
     wired = true;
     imHolder.current = core;
+    // 绑定会话审批：DSH/飞书任一端处理后，把原飞书卡片改成终态（去掉按钮）。
+    core.approvals.patchCard = async (messageId, card) => {
+      if (!larkHolder.available) throw new Error('lark client unavailable');
+      await larkHolder.patchCard(messageId, card);
+    };
     // 0.12.0：feishu_send（agent 主动发消息），只允许本会话绑定的聊天
     const registerSend = (c) => {
       try {
@@ -249,10 +257,18 @@ export function apply(ctx, rawConfig = {}) {
     }
     const stateDir = stateDirOf(config);
     // 飞书审批 answerer 先于桥 attach 创建（bridge 覆写要路由 gapp:* 回调）
-    const remoteApproval = createRemoteApproval(ctx, { im: core, lark: larkHolder, config, ovrRef, log, stateDir });
+    const remoteApproval = createRemoteApproval(ctx, {
+      im: core,
+      lark: larkHolder,
+      config,
+      ovrRef,
+      log,
+      stateDir,
+      registry: getApprovalRegistry().remote,
+    });
     // 飞书提问/计划评审 answerer（bridge 覆写路由 guq:* 回调，同审批）
-    const remoteQuestion = createRemoteQuestion(ctx, { im: core, config, ovrRef, log, stateDir });
-    disposers.push(attach(ctx, core, { state, commands, switcher, ensureBinding, remoteApproval, remoteQuestion }));
+    const remoteQuestion = createRemoteQuestion(ctx, { im: core, lark: larkHolder, config, ovrRef, log, stateDir });
+    disposers.push(attach(ctx, core, { state, commands, switcher, ensureBinding, remoteApproval, remoteQuestion, sessionSwitch }));
     disposers.push(() => remoteApproval.dispose());
     disposers.push(() => remoteQuestion.dispose());
     // UI 覆盖：im-overrides.json > 配置文件（lib/im-overrides.js）。
